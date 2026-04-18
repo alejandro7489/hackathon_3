@@ -16,7 +16,6 @@ from .imu_io import load_imu
 from .report import write_cycles_csv, write_html_report, write_json
 from .video_ops import probe_video, read_frame_at_time
 from .vision import analyze_truck_window_track, detect_truck
-from .imu_features import extract_cycle_features, score_cycles
 from .analytics import run_analytics
 from .alerts import generate_alerts
 
