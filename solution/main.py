@@ -7,9 +7,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .align import estimate_imu_video_offset
+from .align import estimate_imu_video_offset, estimate_windowed_alignment
 from .charts import generate_charts
 from .console_log import ConsoleProgress
+from .imu_features import compute_global_stats, extract_cycle_features, score_cycle
 from .imu_refined import build_refined_segments
 from .imu_io import load_imu
 from .report import write_cycles_csv, write_html_report, write_json
@@ -126,6 +127,46 @@ def run_pipeline(
     ]
     segments_dropped_duration = int(n_seg_before_dur - len(refined))
 
+    # ── IMU global stats + windowed alignment ──────────────────────────────
+    global_imu_stats = compute_global_stats(t_imu, acc)
+    all_durations = [float(s.end_s) - float(s.start_s) for s in refined]
+
+    windowed_left = windowed_right = None
+    try:
+        if camera in ("both", "right"):
+            windowed_right = estimate_windowed_alignment(
+                right, v_right, t_imu, acc, refined,
+                camera_label="right", global_result=align,
+                max_lag_s=8.0, n_frames_per_window=16,
+            )
+            progress_wa_r = (
+                f"Alineacion ventanada (right): metodo={windowed_right.best_method} "
+                f"offset={windowed_right.best_offset_s:.3f}s "
+                f"n_ventanas={windowed_right.n_windows_used} "
+                f"corr_media={windowed_right.windowed_correlation_mean:.3f}"
+            )
+        if camera in ("both", "left"):
+            windowed_left = estimate_windowed_alignment(
+                left, v_left, t_imu, acc, refined,
+                camera_label="left", global_result=align,
+                max_lag_s=8.0, n_frames_per_window=16,
+            )
+    except Exception as _wa_err:
+        windowed_right = windowed_left = None
+        progress_wa_r = f"Alineacion ventanada: error ({_wa_err})"
+
+    # Best offset: prefer windowed if available
+    best_windowed = windowed_right or windowed_left
+    if video_offset_s is not None:
+        effective_offset_s = offset_s
+        effective_alignment_method = "manual_cli"
+    elif best_windowed is not None and best_windowed.best_method != "global_fallback":
+        effective_offset_s = best_windowed.best_offset_s
+        effective_alignment_method = f"windowed_{best_windowed.best_method}"
+    else:
+        effective_offset_s = offset_s
+        effective_alignment_method = alignment_mode
+
     progress.header("=== Progreso (consola) ===")
     progress.line(
         f"IMU: {imu_name} | muestras={len(t_imu)} | modo_camara={camera} | tracking_sobre={track_cam_label}"
@@ -171,9 +212,23 @@ def run_pipeline(
         if camera == "left":
             truck_r = False
 
+        # ── IMU primary scoring ────────────────────────────────────────────
+        imu_feat = extract_cycle_features(t_imu, acc, gyro, seg, i, global_imu_stats)
+        imu_score = score_cycle(imu_feat, global_imu_stats, all_durations, min_segment_s, max_segment_s)
+
+        # Per-segment windowed offset (use windowed result if available, else global)
+        seg_idx = i - 1
+        seg_offset_r = seg_offset_l = effective_offset_s
+        if windowed_right is not None and seg_idx < len(windowed_right.per_window_offsets):
+            seg_offset_r = effective_offset_s + windowed_right.per_window_offsets[seg_idx]
+        if windowed_left is not None and seg_idx < len(windowed_left.per_window_offsets):
+            seg_offset_l = effective_offset_s + windowed_left.per_window_offsets[seg_idx]
+        seg_offset_used = seg_offset_r if track_cam_label == "right" else seg_offset_l
+
+        # ── Video validation (secondary) ──────────────────────────────────
         valid_legacy = truck_r or truck_l
 
-        frames_track = _sample_window_frames(track_path, track_info, s0, s1, offset_s, N_WINDOW_FRAMES)
+        frames_track = _sample_window_frames(track_path, track_info, s0, s1, effective_offset_s, N_WINDOW_FRAMES)
         tw = (
             analyze_truck_window_track(frames_track, dump_zone_y0_frac=float(dump_zone_y0))
             if frames_track
@@ -191,6 +246,20 @@ def run_pipeline(
         else:
             valid_precision = bool(win_ok)
 
+        # ── Combined validation (IMU primary, video secondary) ────────────
+        # visual_score: quality of the video confirmation (0-1)
+        visual_score = 0.0
+        if tw:
+            visual_score = round(
+                0.40 * pres + 0.30 * dump_r + 0.30 * stab, 4
+            )
+
+        # combined_score: IMU weight 65%, video weight 35%
+        combined_score = round(0.65 * imu_score.imu_confidence + 0.35 * visual_score, 4)
+
+        # visual_supported: video provides meaningful confirmation
+        visual_supported = bool(win_ok)
+
         if valid_legacy:
             acc_valid += 1
         if valid_precision:
@@ -199,12 +268,14 @@ def run_pipeline(
         hmm_s = str(seg.hmm_state_name)[:12]
         row = (
             f"{i:>3}/{n_seg:<3} | {i:>4} | {s0:>8.2f} | {s1:>8.2f} | {s1-s0:>6.2f} | "
-            f"{hmm_s:<14} | {str(valid_legacy)[:4]:<4} | {str(valid_precision)[:4]:<4} | "
-            f"{pres:>5.2f} | {stab:>5.2f} | {mid_vid_track:>8.2f}"
+            f"{hmm_s:<14} | {str(imu_score.imu_valid_cycle)[:4]:<4} | {str(valid_precision)[:4]:<4} | "
+            f"{pres:>5.2f} | {imu_score.imu_confidence:>5.2f} | {combined_score:>5.2f}"
         )
         progress.line(row)
         progress.line(
-            f"     acumulado: valid_frame={acc_valid}/{i}  valid_precision={acc_valid_p}/{i}"
+            f"     IMU: conf={imu_score.imu_confidence:.2f} anom={imu_score.anomaly_score:.2f} "
+            f"active={imu_feat.active_fraction:.2f}  |  "
+            f"video: pres={pres:.2f} visual_ok={visual_supported}  |  combined={combined_score:.2f}"
         )
 
         conf_r = round(float(tr.max_confidence), 4) if tr else 0.0
@@ -216,27 +287,52 @@ def run_pipeline(
                 "start_s": round(s0, 3),
                 "end_s": round(s1, 3),
                 "duration_s": round(s1 - s0, 3),
-                "track_camera": track_cam_label,
+                # ── IMU primary scores ────────────────────────────────────
+                "imu_confidence": imu_score.imu_confidence,
+                "cycle_completeness": imu_score.cycle_completeness,
+                "state_consistency": imu_score.state_consistency,
+                "anomaly_score": imu_score.anomaly_score,
+                "imu_valid_cycle": imu_score.imu_valid_cycle,
+                # IMU features summary
+                "acc_mag_mean": round(imu_feat.acc_mag_mean, 3),
+                "acc_mag_rms": round(imu_feat.acc_mag_rms, 3),
+                "acc_energy": round(imu_feat.acc_energy, 2),
+                "jerk_max": round(imu_feat.jerk_max, 3),
+                "n_jerk_peaks": imu_feat.n_jerk_peaks,
+                "active_fraction": round(imu_feat.active_fraction, 3),
+                "gyro_mag_mean": round(imu_feat.gyro_mag_mean, 3),
+                # ── Video secondary scores ────────────────────────────────
+                "visual_score": visual_score,
+                "visual_supported_cycle": visual_supported,
                 "truck_right": truck_r,
                 "truck_left": truck_l,
                 "truck_conf_right": conf_r,
                 "truck_conf_left": conf_l,
+                # backward compat
                 "valid_cycle": valid_legacy,
+                "valid_cycle_precision": valid_precision,
+                # ── Combined ──────────────────────────────────────────────
+                "combined_cycle_score": combined_score,
+                # ── Alignment ─────────────────────────────────────────────
+                "track_camera": track_cam_label,
                 "video_mid_track_s": round(mid_vid_track, 3),
                 "video_mid_right_s": round(mid_vid_r, 3),
-                "imu_to_video_offset_s": round(offset_s, 4),
-                "alignment_mode": alignment_mode,
+                "imu_to_video_offset_s": round(effective_offset_s, 4),
+                "segment_offset_s": round(seg_offset_used, 4),
+                "alignment_mode": effective_alignment_method,
                 "alignment_corr_auto": round(auto_corr, 4),
+                # ── HMM ───────────────────────────────────────────────────
                 "dominant_hmm_state": seg.dominant_hmm_state,
                 "hmm_state_name": seg.hmm_state_name,
+                "hmm_state_entropy": round(imu_feat.hmm_state_entropy, 4),
                 "changepoint_refined": seg.changepoint_refined,
+                # ── Tracking ──────────────────────────────────────────────
                 "truck_presence_ratio_track_right": round(pres, 4) if track_cam_label == "right" else 0.0,
                 "truck_track_stability_right": round(stab, 4) if track_cam_label == "right" else 0.0,
                 "dump_zone_hit_ratio_right": round(dump_r, 4) if track_cam_label == "right" else 0.0,
                 "truck_presence_ratio_track_left": round(pres, 4) if track_cam_label == "left" else 0.0,
                 "truck_track_stability_left": round(stab, 4) if track_cam_label == "left" else 0.0,
                 "dump_zone_hit_ratio_left": round(dump_r, 4) if track_cam_label == "left" else 0.0,
-                "valid_cycle_precision": valid_precision,
             }
         )
 
@@ -245,19 +341,22 @@ def run_pipeline(
     n = len(cycles)
     n_valid = sum(1 for c in cycles if c["valid_cycle"])
     n_valid_p = sum(1 for c in cycles if c.get("valid_cycle_precision"))
+    n_imu_valid = sum(1 for c in cycles if c.get("imu_valid_cycle"))
+    n_combined = sum(1 for c in cycles if c.get("imu_valid_cycle") and c.get("visual_supported_cycle"))
     valid_pct = (100.0 * n_valid / n) if n else 0.0
     valid_pct_p = (100.0 * n_valid_p / n) if n else 0.0
+    imu_valid_pct = (100.0 * n_imu_valid / n) if n else 0.0
     avg_dur = (sum(c["duration_s"] for c in cycles) / n) if n else 0.0
+    mean_imu_conf = float(np.mean([c["imu_confidence"] for c in cycles])) if cycles else 0.0
+    mean_combined = float(np.mean([c["combined_cycle_score"] for c in cycles])) if cycles else 0.0
+    n_anomalies = sum(1 for c in cycles if c.get("anomaly_score", 0) > 0.65)
 
     loads_p = [c for c in cycles if c.get("valid_cycle_precision")]
     n_loads_p = len(loads_p)
     mean_per_load_s = float(np.mean([c["duration_s"] for c in loads_p])) if loads_p else 0.0
-    high_dyn = [
-        c
-        for c in cycles
-        if str(c.get("hmm_state_name", "")).startswith(("E3", "E4"))
-    ]
+    high_dyn = [c for c in cycles if str(c.get("hmm_state_name", "")).startswith(("E3", "E4"))]
     high_dyn_no_truck = [c for c in high_dyn if not c.get("valid_cycle_precision")]
+
     def _fp_conf(c: dict) -> float:
         if camera == "left":
             return float(c.get("truck_conf_left", 0) or 0)
@@ -266,7 +365,8 @@ def run_pipeline(
         return max(float(c.get("truck_conf_right", 0) or 0), float(c.get("truck_conf_left", 0) or 0))
 
     fp_suspects = [
-        c for c in cycles if c.get("valid_cycle") and not c.get("valid_cycle_precision") and _fp_conf(c) < 0.35
+        c for c in cycles
+        if c.get("valid_cycle") and not c.get("valid_cycle_precision") and _fp_conf(c) < 0.35
     ]
 
     kpis = {
@@ -274,18 +374,34 @@ def run_pipeline(
         "avg_cycle_duration_s": round(avg_dur, 3),
         "dead_time_s": round(dead_s, 3),
         "imu_active_time_s": round(productive_s, 3),
+        # IMU-primary metrics
+        "imu_valid_cycles": n_imu_valid,
+        "imu_valid_pct": round(imu_valid_pct, 2),
+        "mean_imu_confidence": round(mean_imu_conf, 3),
+        "mean_combined_score": round(mean_combined, 3),
+        "anomaly_cycles": n_anomalies,
+        "imu_video_combined_cycles": n_combined,
+        # Legacy video metrics (backward compat)
         "valid_cycle_pct": round(valid_pct, 2),
         "valid_cycle_precision_pct": round(valid_pct_p, 2),
         "truck_load_cycles_count_precision": n_loads_p,
         "mean_duration_per_truck_load_s": round(mean_per_load_s, 3),
+        # Timeline
         "timeline_span_s": round(timeline_end, 3),
         "video_left_duration_s": round(v_left.duration_s, 3),
         "video_right_duration_s": round(v_right.duration_s, 3),
         "imu_samples": int(len(t_imu)),
         "imu_input_file": imu_name,
-        "imu_video_offset_s": round(offset_s, 4),
+        # Alignment
+        "imu_video_offset_s": round(effective_offset_s, 4),
+        "alignment_method": effective_alignment_method,
+        "alignment_global_offset_s": round(offset_s, 4),
         "alignment_correlation_peak": round(auto_corr, 4),
-        "alignment_mode": alignment_mode,
+        "windowed_offset_s": round(best_windowed.best_offset_s, 4) if best_windowed else round(offset_s, 4),
+        "windowed_correlation_mean": round(best_windowed.windowed_correlation_mean, 4) if best_windowed else 0.0,
+        "windowed_n_windows": best_windowed.n_windows_used if best_windowed else 0,
+        "windowed_method": best_windowed.best_method if best_windowed else "n/a",
+        # Filters
         "min_segment_s": float(min_segment_s),
         "max_segment_s": float(max_segment_s),
         "segments_before_duration_filter": int(n_seg_before_dur),
@@ -412,7 +528,18 @@ def run_pipeline(
         "runtime_s": round(time.time() - t0, 3),
     }
 
-    charts_b64 = generate_charts(outputs_dir, t_imu, acc, cycles, kpis, align, offset_s)
+    charts_b64 = generate_charts(
+        outputs_dir, t_imu, acc, cycles, kpis, align,
+        effective_offset_s,
+        windowed_right=windowed_right,
+        windowed_left=windowed_left,
+    )
+
+    # alignment_debug.json — for Streamlit viewer and post-analysis
+    alignment_debug = _build_alignment_debug(
+        align, windowed_right, windowed_left, cycles, effective_offset_s, auto_corr
+    )
+    write_json(outputs_dir / "alignment_debug.json", alignment_debug)
 
     payload = {"summary": summary, "cycles": cycles}
     write_json(outputs_dir / "report.json", payload)
@@ -421,6 +548,67 @@ def run_pipeline(
     progress.line("--- fin de segmentos (log acumulativo arriba) ---")
     print(f"OK: escritos resultados en {outputs_dir} (runtime {summary['runtime_s']}s)")
     return 0
+
+
+def _build_alignment_debug(
+    align,
+    windowed_right,
+    windowed_left,
+    cycles: list[dict],
+    effective_offset_s: float,
+    global_corr: float,
+) -> dict:
+    """Build alignment diagnostic payload for Streamlit viewer and HTML."""
+
+    def _wa_to_dict(wa) -> dict:
+        if wa is None:
+            return {}
+        return {
+            "camera": wa.camera_label,
+            "global_offset_s": wa.global_offset_s,
+            "global_correlation": wa.global_correlation,
+            "windowed_offset_s": wa.windowed_offset_s,
+            "windowed_correlation_mean": wa.windowed_correlation_mean,
+            "event_offset_s": wa.event_offset_s,
+            "event_n_pairs": wa.event_n_pairs,
+            "best_offset_s": wa.best_offset_s,
+            "best_method": wa.best_method,
+            "n_windows_used": wa.n_windows_used,
+            "per_window_offsets": wa.per_window_offsets,
+            "per_window_correlations": wa.per_window_correlations,
+        }
+
+    per_segment = [
+        {
+            "cycle_id": c["cycle_id"],
+            "start_s": c["start_s"],
+            "end_s": c["end_s"],
+            "duration_s": c["duration_s"],
+            "segment_offset_s": c.get("segment_offset_s", effective_offset_s),
+            "imu_confidence": c.get("imu_confidence", 0),
+            "imu_valid_cycle": c.get("imu_valid_cycle", False),
+            "visual_supported_cycle": c.get("visual_supported_cycle", False),
+            "combined_cycle_score": c.get("combined_cycle_score", 0),
+            "anomaly_score": c.get("anomaly_score", 0),
+            "hmm_state_name": c.get("hmm_state_name", ""),
+            "active_fraction": c.get("active_fraction", 0),
+        }
+        for c in cycles
+    ]
+
+    return {
+        "effective_offset_s": effective_offset_s,
+        "global_corr": global_corr,
+        "right": _wa_to_dict(windowed_right),
+        "left": _wa_to_dict(windowed_left),
+        "per_segment": per_segment,
+        "summary": {
+            "recommended_offset_s": effective_offset_s,
+            "n_cycles": len(cycles),
+            "n_imu_valid": sum(1 for c in cycles if c.get("imu_valid_cycle")),
+            "n_visual_supported": sum(1 for c in cycles if c.get("visual_supported_cycle")),
+        },
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

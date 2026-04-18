@@ -147,18 +147,22 @@ def _build_rows_html(cycles: list[dict]) -> str:
 
 def _build_kpi_html(kpi: dict) -> str:
     items = [
+        # IMU primary
         ("Ciclos IMU detectados", str(kpi.get("cycles_total", 0))),
+        ("Ciclos v\u00e1lidos IMU (primario)", str(kpi.get("imu_valid_cycles", "n/a")) + "  (" + str(round(float(kpi.get("imu_valid_pct", 0)), 1)) + "%)"),
+        ("Conf. IMU media", str(round(float(kpi.get("mean_imu_confidence", 0)), 3))),
+        ("Score combinado medio", str(round(float(kpi.get("mean_combined_score", 0)), 3))),
+        ("Ciclos an\u00f3malos", str(kpi.get("anomaly_cycles", 0))),
+        # Time
         ("Duraci\u00f3n media ciclo", str(round(float(kpi.get("avg_cycle_duration_s", 0)), 1)) + "s"),
-        ("Tiempo muerto", str(round(float(kpi.get("dead_time_s", 0)))) + "s"),
         ("Tiempo activo IMU", str(round(float(kpi.get("imu_active_time_s", 0)))) + "s"),
-        ("Ciclos v\u00e1lidos (frame)", str(round(float(kpi.get("valid_cycle_pct", 0)), 1)) + "%"),
-        ("Ciclos v\u00e1lidos (precisi\u00f3n)", str(round(float(kpi.get("valid_cycle_precision_pct", 0)), 1)) + "%"),
-        ("Cargas con cami\u00f3n", str(kpi.get("truck_load_cycles_count_precision", 0))),
-        ("Duraci\u00f3n media/carga", str(round(float(kpi.get("mean_duration_per_truck_load_s", 0)), 1)) + "s"),
-        ("Offset IMU\u2192video", str(round(float(kpi.get("imu_video_offset_s", 0)), 3)) + "s"),
-        ("Correlaci\u00f3n alineaci\u00f3n", str(round(float(kpi.get("alignment_correlation_peak", 0)), 3))),
-        ("Mov. innecesario (proxy)", str(kpi.get("proxy_unnecessary_motion_segments", 0))),
-        ("Timeline total", str(round(float(kpi.get("timeline_span_s", 0)))) + "s"),
+        ("Tiempo muerto", str(round(float(kpi.get("dead_time_s", 0)))) + "s"),
+        # Video secondary
+        ("IMU+video confirmados", str(kpi.get("imu_video_combined_cycles", "n/a"))),
+        ("Cargas cam. (precisi\u00f3n)", str(kpi.get("truck_load_cycles_count_precision", 0))),
+        # Alignment
+        ("Offset aplicado", str(round(float(kpi.get("imu_video_offset_s", 0)), 3)) + "s  [" + str(kpi.get("alignment_method", "")) + "]"),
+        ("Corr. global | ventanada", str(round(float(kpi.get("alignment_correlation_peak", 0)), 3)) + " | " + str(round(float(kpi.get("windowed_correlation_mean", 0)), 3))),
     ]
     return "".join(
         '    <div class="card"><b>' + label + '</b><div class="val">' + val + "</div></div>\n"
@@ -172,7 +176,8 @@ def _build_charts_html(charts: dict) -> str:
             "<p><em>Gr\u00e1ficos no disponibles "
             "(matplotlib no instalado o sin datos).</em></p>"
         )
-    order = ["imu_timeline", "duration_hist", "timeline_gantt", "validation_bars", "sync_chart"]
+    order = ["imu_timeline", "imu_scores", "duration_hist", "timeline_gantt",
+             "validation_bars", "alignment_comparison", "sync_chart"]
     parts: list[str] = []
     for name in order:
         b64 = charts.get(name)

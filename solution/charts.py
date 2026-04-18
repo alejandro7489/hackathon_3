@@ -21,6 +21,8 @@ CHART_TITLES = {
     "timeline_gantt": "3. Timeline operativo: actividad vs tiempo muerto",
     "validation_bars": "4. Estado de validación de ciclos",
     "sync_chart": "5. Sincronización IMU ↔ Video",
+    "imu_scores": "6. Scores IMU por ciclo (fuente primaria)",
+    "alignment_comparison": "7. Comparación de alineación: global vs ventanada por cámara",
 }
 
 CHART_NOTES = {
@@ -50,6 +52,18 @@ CHART_NOTES = {
         "La alineación correcta muestra los picos superpuestos. "
         "Panel inferior: función de correlación cruzada; el pico máximo determina el offset óptimo IMU→video."
     ),
+    "imu_scores": (
+        "imu_confidence (azul): probabilidad de que el ciclo sea real según el IMU solo. "
+        "anomaly_score (rojo): que tan atípico es el ciclo (alto = revisar). "
+        "combined_score (verde): score final ponderado (IMU 65%, video 35%). "
+        "Barras con borde verde = imu_valid_cycle=True (IMU valida el ciclo de forma independiente)."
+    ),
+    "alignment_comparison": (
+        "Comparación entre offset global (correlación completa, potencialmente débil) "
+        "y offset ventanado (correlación solo en ventanas activas IMU, más robusto). "
+        "Los puntos son offsets por ventana individual; la línea es el offset recomendado. "
+        "Usar la cámara y método con mayor correlación media."
+    ),
 }
 
 
@@ -78,8 +92,10 @@ def generate_charts(
     kpis: dict,
     align,
     offset_s: float,
+    windowed_right=None,
+    windowed_left=None,
 ) -> dict[str, str]:
-    """Genera hasta 5 gráficos PNG. Retorna {nombre: base64_str}. Falla silenciosamente."""
+    """Genera hasta 7 gráficos PNG. Retorna {nombre: base64_str}. Falla silenciosamente."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -369,6 +385,88 @@ def generate_charts(
 
         fig.suptitle("Sincronización IMU ↔ Video", fontsize=14, fontweight="bold", y=1.01)
         _save_and_close(fig, charts, "sync_chart", outputs_dir)
+    except Exception:
+        pass
+
+    # ── 6. IMU SCORES PER CYCLE ───────────────────────────────────────────────
+    try:
+        if cycles and any("imu_confidence" in c for c in cycles):
+            ids = [c["cycle_id"] for c in cycles]
+            conf = [float(c.get("imu_confidence", 0)) for c in cycles]
+            anom = [float(c.get("anomaly_score", 0)) for c in cycles]
+            comb = [float(c.get("combined_cycle_score", 0)) for c in cycles]
+            imu_valid = [bool(c.get("imu_valid_cycle", False)) for c in cycles]
+
+            x = np.arange(len(ids))
+            fig, ax = plt.subplots(figsize=(max(8, len(ids) * 0.5), 5))
+
+            bar_colors = [_C_VALID_P if v else _C_INVALID for v in imu_valid]
+            bars = ax.bar(x, conf, color=bar_colors, alpha=0.7, width=0.6, zorder=3,
+                          label="IMU confidence")
+            ax.plot(x, anom, color=_C_INVALID, linewidth=1.8, marker="^", markersize=6,
+                    alpha=0.9, label="Anomaly score", zorder=4)
+            ax.plot(x, comb, color="#2ecc71", linewidth=2, marker="o", markersize=5,
+                    linestyle="--", alpha=0.9, label="Combined score (IMU 65% + video 35%)", zorder=4)
+
+            ax.axhline(0.38, color=_C_IMU, linewidth=1, linestyle=":", alpha=0.6,
+                       label="Umbral imu_valid (0.38)")
+            ax.set_xticks(x)
+            ax.set_xticklabels([str(i) for i in ids], fontsize=8)
+            ax.set_xlabel("Ciclo ID")
+            ax.set_ylabel("Score (0-1)")
+            ax.set_ylim(0, 1.15)
+            ax.legend(fontsize=9, loc="upper right")
+            ax.set_title(
+                f"Scores IMU por ciclo (fuente primaria)  |  "
+                f"IMU válidos: {sum(imu_valid)}/{len(ids)}",
+                fontsize=13, fontweight="bold"
+            )
+            _save_and_close(fig, charts, "imu_scores", outputs_dir)
+    except Exception:
+        pass
+
+    # ── 7. ALIGNMENT COMPARISON ───────────────────────────────────────────────
+    try:
+        wa_list = [(windowed_right, "right", _C_INVALID), (windowed_left, "left", _C_VIDEO)]
+        wa_present = [(wa, lbl, col) for wa, lbl, col in wa_list if wa is not None]
+
+        if wa_present:
+            fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+            ax_corr, ax_off = axes
+
+            # Left: correlation comparison (global vs windowed per camera)
+            cam_labels = [lbl for _, lbl, _ in wa_present]
+            g_corrs = [wa.global_correlation for wa, _, _ in wa_present]
+            w_corrs = [wa.windowed_correlation_mean for wa, _, _ in wa_present]
+            bw = 0.35
+            xi = np.arange(len(cam_labels))
+            ax_corr.bar(xi - bw / 2, g_corrs, width=bw, color=_C_DEAD, alpha=0.8,
+                        label="Correlación global (toda la secuencia)")
+            ax_corr.bar(xi + bw / 2, w_corrs, width=bw, color=_C_VALID_P, alpha=0.8,
+                        label="Correlación ventanada (solo ventanas activas)")
+            ax_corr.set_xticks(xi)
+            ax_corr.set_xticklabels([f"Cámara {l}" for l in cam_labels])
+            ax_corr.set_ylabel("Correlación")
+            ax_corr.set_ylim(0, max(max(g_corrs + w_corrs) * 1.3, 0.15))
+            ax_corr.legend(fontsize=9)
+            ax_corr.set_title("Calidad de alineación por cámara", fontsize=12, fontweight="bold")
+
+            # Right: per-window offsets scatter
+            for wa, lbl, col in wa_present:
+                if wa.per_window_offsets:
+                    xi_s = np.arange(len(wa.per_window_offsets))
+                    ax_off.scatter(xi_s, wa.per_window_offsets, color=col, s=60, alpha=0.8,
+                                   label=f"Cam {lbl} (n={len(wa.per_window_offsets)})", zorder=3)
+                ax_off.axhline(wa.best_offset_s, color=col, linewidth=2, linestyle="--",
+                               label=f"Mejor offset {lbl}: {wa.best_offset_s:.2f}s ({wa.best_method})")
+            ax_off.axhline(0, color=_C_IMU, linewidth=1, linestyle=":", alpha=0.4)
+            ax_off.set_xlabel("Índice de ventana (segmento activo)")
+            ax_off.set_ylabel("Offset IMU→video (s)")
+            ax_off.legend(fontsize=8, loc="best")
+            ax_off.set_title("Offset por ventana activa", fontsize=12, fontweight="bold")
+
+            fig.suptitle("Alineación IMU↔Video: global vs ventanada", fontsize=14, fontweight="bold")
+            _save_and_close(fig, charts, "alignment_comparison", outputs_dir)
     except Exception:
         pass
 
