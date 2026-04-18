@@ -21,8 +21,8 @@ CHART_TITLES = {
     "timeline_gantt": "3. Timeline operativo: actividad vs tiempo muerto",
     "validation_bars": "4. Estado de validación de ciclos",
     "sync_chart": "5. Sincronización IMU ↔ Video",
-    "imu_scores": "6. Scores IMU por ciclo (fuente primaria)",
-    "alignment_comparison": "7. Comparación de alineación: global vs ventanada por cámara",
+    "tracking_quality": "6. Métricas de tracking por ciclo",
+    "analytics_overview": "7. Desempeño del operador y productividad",
 }
 
 CHART_NOTES = {
@@ -52,17 +52,18 @@ CHART_NOTES = {
         "La alineación correcta muestra los picos superpuestos. "
         "Panel inferior: función de correlación cruzada; el pico máximo determina el offset óptimo IMU→video."
     ),
-    "imu_scores": (
-        "imu_confidence (azul): probabilidad de que el ciclo sea real según el IMU solo. "
-        "anomaly_score (rojo): que tan atípico es el ciclo (alto = revisar). "
-        "combined_score (verde): score final ponderado (IMU 65%, video 35%). "
-        "Barras con borde verde = imu_valid_cycle=True (IMU valida el ciclo de forma independiente)."
+    "tracking_quality": (
+        "Métricas de tracking multi-frame por ciclo. "
+        "Presencia: fracción de frames con camión detectado (umbral 0.34). "
+        "Estabilidad: consistencia del ID de track entre frames (umbral 0.45). "
+        "Zona descarga: fracción de detecciones en ROI inferior (tolva) (umbral 0.28). "
+        "Fondo verde = validado precisión, naranja = validado frame, rojo = sin validación."
     ),
-    "alignment_comparison": (
-        "Comparación entre offset global (correlación completa, potencialmente débil) "
-        "y offset ventanado (correlación solo en ventanas activas IMU, más robusto). "
-        "Los puntos son offsets por ventana individual; la línea es el offset recomendado. "
-        "Usar la cámara y método con mayor correlación media."
+    "analytics_overview": (
+        "Panel izquierdo: desglose del score de desempeño del operador (0-100) por componente. "
+        "Verde ≥ 75, naranja 50-74, rojo < 50. "
+        "Panel derecho: ritmo de productividad (cargas válidas/hora) en ventana móvil "
+        "con línea de proyección basada en tendencia reciente."
     ),
 }
 
@@ -92,10 +93,8 @@ def generate_charts(
     kpis: dict,
     align,
     offset_s: float,
-    windowed_right=None,
-    windowed_left=None,
 ) -> dict[str, str]:
-    """Genera hasta 7 gráficos PNG. Retorna {nombre: base64_str}. Falla silenciosamente."""
+    """Genera hasta 5 gráficos PNG. Retorna {nombre: base64_str}. Falla silenciosamente."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -388,85 +387,153 @@ def generate_charts(
     except Exception:
         pass
 
-    # ── 6. IMU SCORES PER CYCLE ───────────────────────────────────────────────
+    # ── 6. TRACKING QUALITY PER CYCLE ────────────────────────────────────────
     try:
-        if cycles and any("imu_confidence" in c for c in cycles):
+        if cycles:
+            def _tv(c: dict, kr: str, kl: str) -> float:
+                return max(float(c.get(kr, 0) or 0), float(c.get(kl, 0) or 0))
+
             ids = [c["cycle_id"] for c in cycles]
-            conf = [float(c.get("imu_confidence", 0)) for c in cycles]
-            anom = [float(c.get("anomaly_score", 0)) for c in cycles]
-            comb = [float(c.get("combined_cycle_score", 0)) for c in cycles]
-            imu_valid = [bool(c.get("imu_valid_cycle", False)) for c in cycles]
+            pres = [_tv(c, "truck_presence_ratio_track_right", "truck_presence_ratio_track_left") for c in cycles]
+            stab = [_tv(c, "truck_track_stability_right", "truck_track_stability_left") for c in cycles]
+            dump = [_tv(c, "dump_zone_hit_ratio_right", "dump_zone_hit_ratio_left") for c in cycles]
+
+            fig, (ax_main, ax_conf) = plt.subplots(
+                2, 1, figsize=(14, 6), gridspec_kw={"height_ratios": [3, 1]}
+            )
 
             x = np.arange(len(ids))
-            fig, ax = plt.subplots(figsize=(max(8, len(ids) * 0.5), 5))
 
-            bar_colors = [_C_VALID_P if v else _C_INVALID for v in imu_valid]
-            bars = ax.bar(x, conf, color=bar_colors, alpha=0.7, width=0.6, zorder=3,
-                          label="IMU confidence")
-            ax.plot(x, anom, color=_C_INVALID, linewidth=1.8, marker="^", markersize=6,
-                    alpha=0.9, label="Anomaly score", zorder=4)
-            ax.plot(x, comb, color="#2ecc71", linewidth=2, marker="o", markersize=5,
-                    linestyle="--", alpha=0.9, label="Combined score (IMU 65% + video 35%)", zorder=4)
+            # Fondo por estado de validación
+            for i, c in enumerate(cycles):
+                if c.get("valid_cycle_precision"):
+                    bg = _C_VALID_P
+                elif c.get("valid_cycle"):
+                    bg = _C_VALID_L
+                else:
+                    bg = _C_INVALID
+                for a in (ax_main, ax_conf):
+                    a.axvspan(i - 0.5, i + 0.5, alpha=0.10, color=bg, zorder=0)
 
-            ax.axhline(0.38, color=_C_IMU, linewidth=1, linestyle=":", alpha=0.6,
-                       label="Umbral imu_valid (0.38)")
-            ax.set_xticks(x)
-            ax.set_xticklabels([str(i) for i in ids], fontsize=8)
-            ax.set_xlabel("Ciclo ID")
-            ax.set_ylabel("Score (0-1)")
-            ax.set_ylim(0, 1.15)
-            ax.legend(fontsize=9, loc="upper right")
-            ax.set_title(
-                f"Scores IMU por ciclo (fuente primaria)  |  "
-                f"IMU válidos: {sum(imu_valid)}/{len(ids)}",
-                fontsize=13, fontweight="bold"
+            # Líneas de métricas
+            ax_main.plot(x, pres, "o-", color="#3498db", linewidth=1.8, markersize=5, label="Presencia")
+            ax_main.plot(x, stab, "s-", color="#9b59b6", linewidth=1.8, markersize=5, label="Estabilidad track")
+            ax_main.plot(x, dump, "^-", color="#e67e22", linewidth=1.8, markersize=5, label="Zona descarga")
+
+            # Umbrales de validación
+            ax_main.axhline(0.34, color="#3498db", linewidth=1, linestyle="--", alpha=0.55, label="Umbral presencia (0.34)")
+            ax_main.axhline(0.45, color="#9b59b6", linewidth=1, linestyle="--", alpha=0.55, label="Umbral estabilidad (0.45)")
+            ax_main.axhline(0.28, color="#e67e22", linewidth=1, linestyle="--", alpha=0.55, label="Umbral zona desc. (0.28)")
+
+            ax_main.set_ylabel("Ratio  [0 – 1]")
+            ax_main.set_ylim(-0.05, 1.10)
+            n_window = kpis.get("vision_window_frames", "?")
+            model_lbl = kpis.get("vision_model", "")
+            ax_main.set_title(
+                f"Métricas de tracking por ciclo  |  ventana={n_window} frames  |  modelo={model_lbl}",
+                fontsize=13,
+                fontweight="bold",
             )
-            _save_and_close(fig, charts, "imu_scores", outputs_dir)
+            ax_main.legend(loc="upper right", fontsize=9, ncol=3, framealpha=0.92)
+            ax_main.set_xticks(x)
+            ax_main.set_xticklabels([])
+
+            # Sub-panel: confianza media por ciclo (barras)
+            conf_r = [float(c.get("truck_conf_right", 0) or 0) for c in cycles]
+            conf_l = [float(c.get("truck_conf_left", 0) or 0) for c in cycles]
+            conf_max = [max(r, l) for r, l in zip(conf_r, conf_l)]
+            bar_colors = [
+                _C_VALID_P if c.get("valid_cycle_precision") else
+                (_C_VALID_L if c.get("valid_cycle") else _C_INVALID)
+                for c in cycles
+            ]
+            ax_conf.bar(x, conf_max, color=bar_colors, alpha=0.75, width=0.6, zorder=2)
+            ax_conf.axhline(0.25, color="#555", linewidth=1, linestyle=":", alpha=0.6, label="Conf. mín. (0.25)")
+            ax_conf.set_ylabel("Conf.", fontsize=9)
+            ax_conf.set_ylim(0, 1.0)
+            ax_conf.set_xticks(x)
+            ax_conf.set_xticklabels([str(i) for i in ids], fontsize=8, rotation=45 if len(ids) > 20 else 0)
+            ax_conf.set_xlabel("ID de ciclo")
+            ax_conf.legend(fontsize=8, loc="upper right")
+
+            fig.suptitle("Calidad de detección visual por ciclo", fontsize=14, fontweight="bold", y=1.01)
+            _save_and_close(fig, charts, "tracking_quality", outputs_dir)
     except Exception:
         pass
 
-    # ── 7. ALIGNMENT COMPARISON ───────────────────────────────────────────────
+    # ── 7. ANALYTICS OVERVIEW ─────────────────────────────────────────────────
     try:
-        wa_list = [(windowed_right, "right", _C_INVALID), (windowed_left, "left", _C_VIDEO)]
-        wa_present = [(wa, lbl, col) for wa, lbl, col in wa_list if wa is not None]
+        breakdown = kpis.get("operator_score_breakdown") or {}
+        score = int(kpis.get("operator_score", 0))
+        level = str(kpis.get("operator_level", ""))
 
-        if wa_present:
-            fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-            ax_corr, ax_off = axes
+        fig, (ax_score, ax_prod) = plt.subplots(1, 2, figsize=(14, 5))
 
-            # Left: correlation comparison (global vs windowed per camera)
-            cam_labels = [lbl for _, lbl, _ in wa_present]
-            g_corrs = [wa.global_correlation for wa, _, _ in wa_present]
-            w_corrs = [wa.windowed_correlation_mean for wa, _, _ in wa_present]
-            bw = 0.35
-            xi = np.arange(len(cam_labels))
-            ax_corr.bar(xi - bw / 2, g_corrs, width=bw, color=_C_DEAD, alpha=0.8,
-                        label="Correlación global (toda la secuencia)")
-            ax_corr.bar(xi + bw / 2, w_corrs, width=bw, color=_C_VALID_P, alpha=0.8,
-                        label="Correlación ventanada (solo ventanas activas)")
-            ax_corr.set_xticks(xi)
-            ax_corr.set_xticklabels([f"Cámara {l}" for l in cam_labels])
-            ax_corr.set_ylabel("Correlación")
-            ax_corr.set_ylim(0, max(max(g_corrs + w_corrs) * 1.3, 0.15))
-            ax_corr.legend(fontsize=9)
-            ax_corr.set_title("Calidad de alineación por cámara", fontsize=12, fontweight="bold")
+        # Panel izquierdo: desglose del score
+        bd_labels = ["Carga válida", "Utilización", "Consistencia", "Eficiencia"]
+        bd_vals = [
+            float(breakdown.get("valid_load_score", 0)),
+            float(breakdown.get("utilization_score", 0)),
+            float(breakdown.get("consistency_score", 0)),
+            float(breakdown.get("efficiency_score", 0)),
+        ]
+        bd_colors = [
+            _C_VALID_P if v >= 75 else (_C_VALID_L if v >= 50 else _C_INVALID)
+            for v in bd_vals
+        ]
+        bars = ax_score.barh(bd_labels, bd_vals, color=bd_colors, height=0.45, zorder=2)
+        for bar, val in zip(bars, bd_vals):
+            ax_score.text(
+                min(val + 1.5, 96), bar.get_y() + bar.get_height() / 2,
+                f"{val:.0f}", va="center", fontsize=12, fontweight="bold", color="#2c3e50",
+            )
+        ax_score.axvline(75, color="#aaa", linewidth=1, linestyle="--", alpha=0.5, label="Meta alta (75)")
+        ax_score.axvline(50, color="#ccc", linewidth=1, linestyle=":",  alpha=0.5, label="Meta media (50)")
+        ax_score.set_xlim(0, 115)
+        ax_score.legend(fontsize=8, loc="lower right")
+        score_color = _C_VALID_P if score >= 75 else (_C_VALID_L if score >= 50 else _C_INVALID)
+        ax_score.set_title(
+            f"Score operador: {score}/100  |  Nivel: {level}",
+            fontsize=13, fontweight="bold", color=score_color,
+        )
+        ax_score.set_xlabel("Puntuación (0-100)")
 
-            # Right: per-window offsets scatter
-            for wa, lbl, col in wa_present:
-                if wa.per_window_offsets:
-                    xi_s = np.arange(len(wa.per_window_offsets))
-                    ax_off.scatter(xi_s, wa.per_window_offsets, color=col, s=60, alpha=0.8,
-                                   label=f"Cam {lbl} (n={len(wa.per_window_offsets)})", zorder=3)
-                ax_off.axhline(wa.best_offset_s, color=col, linewidth=2, linestyle="--",
-                               label=f"Mejor offset {lbl}: {wa.best_offset_s:.2f}s ({wa.best_method})")
-            ax_off.axhline(0, color=_C_IMU, linewidth=1, linestyle=":", alpha=0.4)
-            ax_off.set_xlabel("Índice de ventana (segmento activo)")
-            ax_off.set_ylabel("Offset IMU→video (s)")
-            ax_off.legend(fontsize=8, loc="best")
-            ax_off.set_title("Offset por ventana activa", fontsize=12, fontweight="bold")
+        # Panel derecho: productividad rolling
+        valid_loads = sorted(
+            [c for c in cycles if c.get("valid_cycle_precision")],
+            key=lambda c: float(c.get("start_s", 0)),
+        )
+        if len(valid_loads) >= 3:
+            win = max(2, min(5, len(valid_loads) // 2))
+            rt, rv = [], []
+            for i in range(len(valid_loads) - win + 1):
+                w = valid_loads[i : i + win]
+                span = float(w[-1]["end_s"]) - float(w[0]["start_s"])
+                if span > 0:
+                    rt.append((float(w[0]["start_s"]) + float(w[-1]["end_s"])) / 2)
+                    rv.append(win / span * 3600.0)
+            if rt:
+                ax_prod.plot(rt, rv, "o-", color=_C_VIDEO, linewidth=2, markersize=5, label="Ritmo actual")
+                ax_prod.fill_between(rt, 0, rv, alpha=0.12, color=_C_VIDEO)
+                proj = float(kpis.get("cycles_per_hour_projected", rv[-1]))
+                trend = str(kpis.get("productivity_trend", "stable"))
+                proj_color = _C_VALID_P if trend == "improving" else (_C_INVALID if trend == "declining" else _C_VIDEO)
+                ax_prod.axhline(
+                    proj, color=proj_color, linewidth=1.8, linestyle="--",
+                    label=f"Proyección: {proj:.1f} c/h ({trend})",
+                )
+                ax_prod.legend(fontsize=9, loc="upper right")
+        else:
+            ax_prod.text(0.5, 0.5, "Datos insuficientes\n(< 3 cargas válidas)",
+                        ha="center", va="center", transform=ax_prod.transAxes, fontsize=11, color="#888")
 
-            fig.suptitle("Alineación IMU↔Video: global vs ventanada", fontsize=14, fontweight="bold")
-            _save_and_close(fig, charts, "alignment_comparison", outputs_dir)
+        ax_prod.set_xlabel("Tiempo (s)")
+        ax_prod.set_ylabel("Cargas/hora")
+        ax_prod.set_title("Productividad en ventana móvil", fontsize=13, fontweight="bold")
+        ax_prod.set_ylim(bottom=0)
+
+        fig.suptitle("Análisis de desempeño del operador", fontsize=14, fontweight="bold", y=1.01)
+        _save_and_close(fig, charts, "analytics_overview", outputs_dir)
     except Exception:
         pass
 

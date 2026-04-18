@@ -16,6 +16,9 @@ from .imu_io import load_imu
 from .report import write_cycles_csv, write_html_report, write_json
 from .video_ops import probe_video, read_frame_at_time
 from .vision import analyze_truck_window_track, detect_truck
+from .imu_features import extract_cycle_features, score_cycles
+from .analytics import run_analytics
+from .alerts import generate_alerts
 
 
 def _repo_root() -> Path:
@@ -23,7 +26,7 @@ def _repo_root() -> Path:
 
 
 MAX_REFINED_SEGMENTS = 80
-N_WINDOW_FRAMES = 6
+N_WINDOW_FRAMES = 9
 
 
 def _video_time(imu_t: float, offset_s: float, dur: float) -> float:
@@ -56,6 +59,9 @@ def run_pipeline(
     min_align_corr: float = 0.28,
     dump_zone_y0: float = 0.52,
     precision_coherent: bool = True,
+    model_name: str = "yolov8s.pt",
+    imgsz: int = 640,
+    min_box_area_frac: float = 0.01,
 ) -> int:
     t0 = time.time()
     camera = (camera or "both").lower().strip()
@@ -102,6 +108,30 @@ def run_pipeline(
         alignment_mode = "auto_low_corr_zero"
     else:
         offset_s = auto_offset
+
+    # ── alignment_debug.json ─────────────────────────────────────────────────
+    def _samp(arr, n: int = 120) -> list:
+        a = np.asarray(arr, dtype=float)
+        if len(a) <= n:
+            return [round(float(v), 5) for v in a]
+        idx = np.linspace(0, len(a) - 1, n).astype(int)
+        return [round(float(v), 5) for v in a[idx]]
+
+    write_json(
+        outputs_dir / "alignment_debug.json",
+        {
+            "offset_s_auto": round(auto_offset, 4),
+            "offset_s_applied": round(offset_s, 4),
+            "correlation_peak": round(auto_corr, 4),
+            "alignment_mode": alignment_mode,
+            "n_bins": int(align.n_bins),
+            "min_align_corr_threshold": float(min_align_corr),
+            "imu_binned_times": _samp(align.imu_binned_times),
+            "imu_binned_values": _samp(align.imu_binned_values),
+            "video_motion_times": _samp(align.video_motion_times),
+            "video_motion_values": _samp(align.video_motion_values),
+        },
+    )
 
     track_path = right if camera in ("both", "right") else left
     track_info = v_right if camera in ("both", "right") else v_left
@@ -200,10 +230,10 @@ def run_pipeline(
         tr = tl = None
         if camera in ("both", "right"):
             fr = read_frame_at_time(right, mid_vid_r, v_right)
-            tr = detect_truck(fr) if fr is not None else None
+            tr = detect_truck(fr, model_name=model_name, imgsz=imgsz, min_box_area_frac=min_box_area_frac) if fr is not None else None
         if camera in ("both", "left"):
             fl = read_frame_at_time(left, mid_vid_l, v_left)
-            tl = detect_truck(fl) if fl is not None else None
+            tl = detect_truck(fl, model_name=model_name, imgsz=imgsz, min_box_area_frac=min_box_area_frac) if fl is not None else None
 
         truck_r = bool(tr.truck_detected) if tr else False
         truck_l = bool(tl.truck_detected) if tl else False
@@ -230,7 +260,13 @@ def run_pipeline(
 
         frames_track = _sample_window_frames(track_path, track_info, s0, s1, effective_offset_s, N_WINDOW_FRAMES)
         tw = (
-            analyze_truck_window_track(frames_track, dump_zone_y0_frac=float(dump_zone_y0))
+            analyze_truck_window_track(
+                frames_track,
+                dump_zone_y0_frac=float(dump_zone_y0),
+                model_name=model_name,
+                imgsz=imgsz,
+                min_box_area_frac=min_box_area_frac,
+            )
             if frames_track
             else None
         )
@@ -336,6 +372,26 @@ def run_pipeline(
             }
         )
 
+    # ── Enriquecer ciclos con features IMU ──────────────────────────────────
+    _raw_feats = [
+        extract_cycle_features(t_imu, acc, gyro, float(c["start_s"]), float(c["end_s"]))
+        for c in cycles
+    ]
+    _scored_feats = score_cycles(_raw_feats)
+    for _c, _f in zip(cycles, _scored_feats):
+        _c.update({
+            "active_fraction": round(_f.active_fraction, 4),
+            "state_consistency": round(_f.state_consistency, 4),
+            "anomaly_score": round(_f.anomaly_score, 4),
+            "imu_confidence": round(_f.imu_confidence, 4),
+            "n_jerk_peaks": _f.n_jerk_peaks,
+            "imu_valid_cycle": bool(_f.imu_confidence >= 0.3 and _f.active_fraction >= 0.3),
+            "visual_supported_cycle": bool(_c.get("valid_cycle") or _c.get("valid_cycle_precision")),
+            "combined_cycle_score": round(
+                0.5 * _f.imu_confidence + 0.5 * (1.0 - _f.anomaly_score), 4
+            ),
+        })
+
     productive_s = sum(c["duration_s"] for c in cycles)
     dead_s = max(0.0, timeline_end - productive_s)
     n = len(cycles)
@@ -409,82 +465,51 @@ def run_pipeline(
         "dump_zone_y0_frac": float(dump_zone_y0),
         "precision_coherent": bool(precision_coherent),
         "min_align_corr_threshold": float(min_align_corr),
+        "vision_model": model_name,
+        "vision_imgsz": imgsz,
+        "vision_min_box_area_frac": min_box_area_frac,
+        "vision_window_frames": N_WINDOW_FRAMES,
         "proxy_unnecessary_motion_segments": len(high_dyn_no_truck),
         "proxy_operator_attention_segments": len(fp_suspects),
         "camera_mode": camera,
     }
 
-    # === Business Intelligence Layer ===
-    _score_prec = (n_valid_p / n_valid * 100.0) if n_valid > 0 else 0.0
-    _score_eff = (n_valid / n * 100.0) if n > 0 else 0.0
-    _score_quality = mean_combined * 100.0  # IMU+video combined signal
-    operator_score = int(_score_prec * 0.35 + _score_eff * 0.35 + _score_quality * 0.30)
-    operator_level = "Alto" if operator_score > 80 else "Medio" if operator_score > 60 else "Bajo"
-
-    porcentaje_muerto = (dead_s / timeline_end * 100.0) if timeline_end > 0 else 0.0
-    if porcentaje_muerto > 30:
-        logistic_status = "Cuello de Botella"
-        logistic_action = (
-            f"La pala espera inactiva el {porcentaje_muerto:.1f}% del tiempo. "
-            "Considerar despachar un camión adicional al circuito."
-        )
-    elif porcentaje_muerto < 5:
-        logistic_status = "Sobresaturación"
-        logistic_action = (
-            f"Posible cola de camiones ({porcentaje_muerto:.1f}% tiempo muerto). "
-            "Considerar redirigir unidades a otra pala."
-        )
-    else:
-        logistic_status = "Óptimo"
-        logistic_action = (
-            f"Flujo de camiones equilibrado ({porcentaje_muerto:.1f}% tiempo muerto). "
-            "Mantener despacho actual."
-        )
-
-    bi_alerts: list[dict] = []
-    for _c in cycles:
-        if not _c.get("valid_cycle") and float(_c.get("duration_s", 0)) > 10:
-            bi_alerts.append({
-                "type": "Falsa Excavación",
-                "severity": "high",
-                "time": f"{float(_c.get('start_s', 0)):.1f}s",
-                "msg": (
-                    f"Ciclo sin camión ({float(_c.get('duration_s', 0)):.0f}s). "
-                    f"Conf. IMU={float(_c.get('imu_confidence', 0)):.2f}."
-                ),
-            })
-        elif float(_c.get("dump_zone_hit_ratio_right", 0)) < 0.2 and _c.get("truck_right"):
-            bi_alerts.append({
-                "type": "Precisión Baja",
-                "severity": "medium",
-                "time": f"{float(_c.get('start_s', 0)):.1f}s",
-                "msg": "Descarga posiblemente fuera del centro de la tolva.",
-            })
-        elif float(_c.get("anomaly_score", 0)) > 0.65:
-            bi_alerts.append({
-                "type": "Anomalía IMU",
-                "severity": "medium",
-                "time": f"{float(_c.get('start_s', 0)):.1f}s",
-                "msg": (
-                    f"Patrón IMU anómalo (score={float(_c.get('anomaly_score', 0)):.2f}). "
-                    "Revisar operación."
-                ),
-            })
-
-    _TONS_PER_BUCKET = 60  # capacidad nominal cucharon EX-5600
-    _ciclos_hr = int(n_valid_p * (3600 / timeline_end)) if timeline_end > 0 else 0
+    # ── Analytics + Alertas ──────────────────────────────────────────────────
+    _mean_imu = float(np.mean([c.get("imu_confidence", 0.0) for c in cycles])) if cycles else 0.0
+    _mean_comb = float(np.mean([c.get("combined_cycle_score", 0.0) for c in cycles])) if cycles else 0.0
+    _anomaly_ct = int(sum(1 for c in cycles if float(c.get("anomaly_score", 0.0)) > 0.6))
+    
     kpis.update({
-        "operator_score": operator_score,
-        "operator_level": operator_level,
-        "logistic_status": logistic_status,
-        "logistic_action": logistic_action,
-        "idle_pct": round(porcentaje_muerto, 1),
-        "bi_alerts": bi_alerts,
-        "bi_alerts_count": len(bi_alerts),
-        "pred_cycles_hr": _ciclos_hr,
-        "pred_tons_hr": _ciclos_hr * _TONS_PER_BUCKET,
+        "mean_imu_confidence": round(_mean_imu, 4),
+        "mean_combined_score": round(_mean_comb, 4),
+        "anomaly_cycles": _anomaly_ct,
         "productive_min": round(productive_s / 60.0, 1),
         "idle_min": round(dead_s / 60.0, 1),
+        "idle_pct": round((dead_s / timeline_end * 100.0), 1) if timeline_end > 0 else 0.0,
+    })
+
+    # Run modular analytics and alerts
+    _analytics = run_analytics(cycles, kpis)
+    _alerts = generate_alerts(cycles, kpis)
+
+    # Integrated metrics for Dashboard Premium
+    kpis.update({
+        "operator_score": _analytics.operator_score.score,
+        "operator_level": _analytics.operator_score.level,
+        "operator_main_problem": _analytics.operator_score.main_problem,
+        "operator_score_breakdown": {
+            "valid_load_score": _analytics.operator_score.breakdown.valid_load_score,
+            "utilization_score": _analytics.operator_score.breakdown.utilization_score,
+            "consistency_score": _analytics.operator_score.breakdown.consistency_score,
+            "efficiency_score": _analytics.operator_score.breakdown.efficiency_score,
+        },
+        "logistic_status": _analytics.flow_insights.status,
+        "logistic_action": _analytics.flow_insights.action,
+        "bi_alerts": [a.to_dict() for a in _alerts],
+        "bi_alerts_count": len(_alerts),
+        "pred_cycles_hr": _analytics.productivity_prediction.cycles_per_hour_current,
+        "pred_tons_hr": _analytics.productivity_prediction.cycles_per_hour_current * 60, # ~60t per cycle base
+        "productivity_trend": _analytics.productivity_prediction.trend,
     })
 
     verification_guide = {
@@ -626,10 +651,21 @@ def run_pipeline(
     )
     write_json(outputs_dir / "alignment_debug.json", alignment_debug)
 
-    payload = {"summary": summary, "cycles": cycles}
+    payload = {
+        "summary": summary,
+        "cycles": cycles,
+        "analytics": {
+            **_analytics.to_dict(),
+            "alerts": [a.to_dict() for a in _alerts],
+        },
+    }
     write_json(outputs_dir / "report.json", payload)
     write_cycles_csv(outputs_dir / "cycles.csv", cycles)
-    write_html_report(outputs_dir / "report.html", summary, cycles, charts=charts_b64)
+    write_html_report(
+        outputs_dir / "report.html", summary, cycles,
+        charts=charts_b64,
+        analytics={**_analytics.to_dict(), "alerts": [a.to_dict() for a in _alerts]},
+    )
     progress.line("--- fin de segmentos (log acumulativo arriba) ---")
     print(f"OK: escritos resultados en {outputs_dir} (runtime {summary['runtime_s']}s)")
     return 0
@@ -756,6 +792,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Desactiva regla extra: precision requiere frame medio O presencia>=0.48 en ventana.",
     )
+    parser.add_argument(
+        "--model",
+        default="yolov8s.pt",
+        help="Modelo YOLOv8: yolov8n.pt (rapido), yolov8s.pt (balanceado), yolov8m.pt (mayor precision). Se descarga automaticamente.",
+    )
+    parser.add_argument(
+        "--imgsz",
+        type=int,
+        default=640,
+        help="Tamaño de imagen para inferencia YOLOv8 (px). 416=rapido, 640=balanceado, 1280=maxima calidad.",
+    )
+    parser.add_argument(
+        "--min-box-area",
+        type=float,
+        default=0.01,
+        help="Fraccion minima del area del frame que debe ocupar un bbox para ser valido (filtra falsos positivos pequeños).",
+    )
     args = parser.parse_args(argv)
     inputs_dir = args.inputs.resolve()
     outputs_dir = args.outputs.resolve()
@@ -770,6 +823,9 @@ def main(argv: list[str] | None = None) -> int:
         min_align_corr=args.min_align_corr,
         dump_zone_y0=args.dump_zone_y0,
         precision_coherent=not args.no_precision_coherent,
+        model_name=args.model,
+        imgsz=args.imgsz,
+        min_box_area_frac=args.min_box_area,
     )
 
 
