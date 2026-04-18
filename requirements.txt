@@ -1,8 +1,11 @@
-# Editen segun necesiten. Estas son sugerencias comunes para CV + IMU.
-# Si usan otro stack (Node, Rust, etc), borren este archivo y agreguen el suyo.
-
+# Dependencias del pipeline (sin paths absolutos ni claves).
 opencv-python>=4.8.0
 numpy>=1.24.0
 pandas>=2.0.0
 scipy>=1.11.0
 matplotlib>=3.7.0
+ultralytics>=8.0.0
+ruptures>=1.1.9
+hmmlearn>=0.3.2
+scikit-learn>=1.3.0
+lap>=0.5.12

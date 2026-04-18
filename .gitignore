@@ -1,6 +1,7 @@
 # Datasets - NO commitear archivos de video pesados
 inputs/*.mp4
 inputs/*.csv
+inputs/*.npy
 inputs/*.svo2
 outputs/*.mp4
 outputs/*.csv
@@ -38,3 +39,4 @@ package-lock.json
 *.key
 ANTHROPIC_API_KEY
 .anthropic/
+Archive/*.mp4

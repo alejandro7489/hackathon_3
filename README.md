@@ -26,7 +26,7 @@ git push --tags
 
 Jebi va a clonar este repo y correr `bash run.sh` contra un dataset de testeo distinto al de desarrollo. Su solucion debe:
 
-1. Leer los datos desde `./inputs/` (mismos nombres de archivo que el dev dataset: `shovel_left.mp4`, `shovel_right.mp4`, `imu_data.csv`)
+1. Leer los datos desde `./inputs/` (`shovel_left.mp4`, `shovel_right.mp4` y **IMU**: `imu_data.csv` *o* `imu_data.npy` — Jebi entrega CSV; el `.npy` sirve para desarrollo local, p. ej. copiando `Archive/imu_data.npy` a `inputs/imu_data.npy`)
 2. Escribir resultados en `./outputs/` (formato libre: JSON, CSV, reporte HTML, video anotado)
 3. Completar en menos de **10 minutos** en una laptop estandar
 4. Ser reproducible: sin claves hardcoded, sin paths absolutos
