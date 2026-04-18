@@ -414,6 +414,79 @@ def run_pipeline(
         "camera_mode": camera,
     }
 
+    # === Business Intelligence Layer ===
+    _score_prec = (n_valid_p / n_valid * 100.0) if n_valid > 0 else 0.0
+    _score_eff = (n_valid / n * 100.0) if n > 0 else 0.0
+    _score_quality = mean_combined * 100.0  # IMU+video combined signal
+    operator_score = int(_score_prec * 0.35 + _score_eff * 0.35 + _score_quality * 0.30)
+    operator_level = "Alto" if operator_score > 80 else "Medio" if operator_score > 60 else "Bajo"
+
+    porcentaje_muerto = (dead_s / timeline_end * 100.0) if timeline_end > 0 else 0.0
+    if porcentaje_muerto > 30:
+        logistic_status = "Cuello de Botella"
+        logistic_action = (
+            f"La pala espera inactiva el {porcentaje_muerto:.1f}% del tiempo. "
+            "Considerar despachar un camión adicional al circuito."
+        )
+    elif porcentaje_muerto < 5:
+        logistic_status = "Sobresaturación"
+        logistic_action = (
+            f"Posible cola de camiones ({porcentaje_muerto:.1f}% tiempo muerto). "
+            "Considerar redirigir unidades a otra pala."
+        )
+    else:
+        logistic_status = "Óptimo"
+        logistic_action = (
+            f"Flujo de camiones equilibrado ({porcentaje_muerto:.1f}% tiempo muerto). "
+            "Mantener despacho actual."
+        )
+
+    bi_alerts: list[dict] = []
+    for _c in cycles:
+        if not _c.get("valid_cycle") and float(_c.get("duration_s", 0)) > 10:
+            bi_alerts.append({
+                "type": "Falsa Excavación",
+                "severity": "high",
+                "time": f"{float(_c.get('start_s', 0)):.1f}s",
+                "msg": (
+                    f"Ciclo sin camión ({float(_c.get('duration_s', 0)):.0f}s). "
+                    f"Conf. IMU={float(_c.get('imu_confidence', 0)):.2f}."
+                ),
+            })
+        elif float(_c.get("dump_zone_hit_ratio_right", 0)) < 0.2 and _c.get("truck_right"):
+            bi_alerts.append({
+                "type": "Precisión Baja",
+                "severity": "medium",
+                "time": f"{float(_c.get('start_s', 0)):.1f}s",
+                "msg": "Descarga posiblemente fuera del centro de la tolva.",
+            })
+        elif float(_c.get("anomaly_score", 0)) > 0.65:
+            bi_alerts.append({
+                "type": "Anomalía IMU",
+                "severity": "medium",
+                "time": f"{float(_c.get('start_s', 0)):.1f}s",
+                "msg": (
+                    f"Patrón IMU anómalo (score={float(_c.get('anomaly_score', 0)):.2f}). "
+                    "Revisar operación."
+                ),
+            })
+
+    _TONS_PER_BUCKET = 60  # capacidad nominal cucharon EX-5600
+    _ciclos_hr = int(n_valid_p * (3600 / timeline_end)) if timeline_end > 0 else 0
+    kpis.update({
+        "operator_score": operator_score,
+        "operator_level": operator_level,
+        "logistic_status": logistic_status,
+        "logistic_action": logistic_action,
+        "idle_pct": round(porcentaje_muerto, 1),
+        "bi_alerts": bi_alerts,
+        "bi_alerts_count": len(bi_alerts),
+        "pred_cycles_hr": _ciclos_hr,
+        "pred_tons_hr": _ciclos_hr * _TONS_PER_BUCKET,
+        "productive_min": round(productive_s / 60.0, 1),
+        "idle_min": round(dead_s / 60.0, 1),
+    })
+
     verification_guide = {
         "como_verificar_que_es_camion": (
             "YOLOv8 COCO clase 'truck' no conoce el modelo exacto del camión minero: puede confundir "
