@@ -110,7 +110,8 @@ def extract_cycle_features(
     state_entropy = _hmm_entropy(seg.hmm_state_histogram)
 
     rms = float(np.sqrt(np.mean(mag**2)))
-    energy = float(np.trapz(mag**2, t_s)) if n > 1 else 0.0
+    _trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
+    energy = float(_trapz(mag**2, t_s)) if n > 1 else 0.0
 
     return CycleFeatures(
         cycle_id=cycle_id,
