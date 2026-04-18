@@ -371,25 +371,7 @@ def run_pipeline(
             }
         )
 
-    # ── Enriquecer ciclos con features IMU ──────────────────────────────────
-    _raw_feats = [
-        extract_cycle_features(t_imu, acc, gyro, float(c["start_s"]), float(c["end_s"]))
-        for c in cycles
-    ]
-    _scored_feats = score_cycles(_raw_feats)
-    for _c, _f in zip(cycles, _scored_feats):
-        _c.update({
-            "active_fraction": round(_f.active_fraction, 4),
-            "state_consistency": round(_f.state_consistency, 4),
-            "anomaly_score": round(_f.anomaly_score, 4),
-            "imu_confidence": round(_f.imu_confidence, 4),
-            "n_jerk_peaks": _f.n_jerk_peaks,
-            "imu_valid_cycle": bool(_f.imu_confidence >= 0.3 and _f.active_fraction >= 0.3),
-            "visual_supported_cycle": bool(_c.get("valid_cycle") or _c.get("valid_cycle_precision")),
-            "combined_cycle_score": round(
-                0.5 * _f.imu_confidence + 0.5 * (1.0 - _f.anomaly_score), 4
-            ),
-        })
+
 
     productive_s = sum(c["duration_s"] for c in cycles)
     dead_s = max(0.0, timeline_end - productive_s)
