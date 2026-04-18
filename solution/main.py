@@ -601,6 +601,18 @@ def run_pipeline(
         "runtime_s": round(time.time() - t0, 3),
     }
 
+    # IMU signal subsampled for live JS chart (≤800 puntos)
+    _max_pts = 800
+    if len(t_imu) > _max_pts:
+        _idx = np.linspace(0, len(t_imu) - 1, _max_pts).astype(int)
+        _t_sub, _mag_sub = t_imu[_idx], np.linalg.norm(acc[_idx], axis=1)
+    else:
+        _t_sub, _mag_sub = t_imu, np.linalg.norm(acc, axis=1)
+    summary["imu_chart_data"] = {
+        "t": [round(float(x), 2) for x in _t_sub],
+        "mag": [round(float(x), 3) for x in _mag_sub],
+    }
+
     charts_b64 = generate_charts(
         outputs_dir, t_imu, acc, cycles, kpis, align,
         effective_offset_s,
