@@ -1,70 +1,17 @@
-# Jebi Hackathon 2026 - Grupo 03
+# Jebi Mining Analytics
 
-Repositorio oficial de entrega para el grupo 03 del Jebi Hackathon 2026.
+**¿Cómo reconocer un ciclo de carga cuando la pala se mueve y el camión entra y sale de cámara?** En la Jebi Hackathon 2026, el Grupo 03 combinó las señales de movimiento de una pala Hitachi EX-5600 con video de dos cámaras para estudiar sus ciclos de carga.
 
-## El reto
+![Cronología de los ciclos de la pala generada por el prototipo](outputs/chart_timeline_gantt.png)
 
-**Tema: Mining Productivity 2.0**
+## Cómo leer el prototipo
 
-Usando 15 minutos de datos de una pala Hitachi EX-5600 cargando camiones (video estereo + IMU), proponer una solucion que ayude al operador de mina a incrementar la productividad.
+1. **Alinear las señales.** El programa estima el desfase entre el movimiento de la imagen y el registro inercial. [Sincronización](solution/align.py)
+2. **Contrastar los ciclos.** En cada segmento compara la señal de la pala con la presencia de camiones detectados en video. Registra qué cámara aportó la observación y durante qué parte del segmento apareció un camión. [Procesamiento en Python](solution/main.py) · [Detección visual](solution/vision.py)
+3. **Revisar el resultado.** El informe y el panel permiten explorar duraciones y examinar los ciclos individualmente. Para evaluar el acierto en otra operación haría falta contrastar las detecciones con ciclos anotados por una persona. [Panel Streamlit](app_streamlit.py) · [Gráficos del proyecto](outputs/)
 
-**Principio guia:** "No se puede gestionar lo que no se puede medir."
+## Ejecución con los datos del reto
 
-## Como entregar
+Con los archivos de entrada autorizados en `inputs/`, ejecuta `bash run.sh`. El proceso genera los resultados en `outputs/`. Después, desde el entorno Python del proyecto, ejecuta `streamlit run app_streamlit.py` para abrir el panel.
 
-Su entrega final es lo que esta en la branch `main` con el tag `submission` antes de las **17:00 del 18 de abril**.
-
-```bash
-git add .
-git commit -m "Final submission"
-git push origin main
-git tag submission
-git push --tags
-```
-
-## Contrato del entrypoint
-
-Jebi va a clonar este repo y correr `bash run.sh` contra un dataset de testeo distinto al de desarrollo. Su solucion debe:
-
-1. Leer los datos desde `./inputs/` (`shovel_left.mp4`, `shovel_right.mp4` y **IMU**: `imu_data.csv` *o* `imu_data.npy` — Jebi entrega CSV; el `.npy` sirve para desarrollo local, p. ej. copiando `Archive/imu_data.npy` a `inputs/imu_data.npy`)
-2. Escribir resultados en `./outputs/` (formato libre: JSON, CSV, reporte HTML, video anotado)
-3. Completar en menos de **10 minutos** en una laptop estandar
-4. Ser reproducible: sin claves hardcoded, sin paths absolutos
-
-**Si `run.sh` no corre contra el test dataset, su grupo queda fuera de los 8 finalistas.**
-
-## Estructura del repo
-
-```
-.
-├── README.md           # Este archivo (pueden reemplazarlo con el suyo)
-├── run.sh              # Entrypoint que Jebi va a ejecutar (editar)
-├── requirements.txt    # Dependencias Python (editar segun necesiten)
-├── solution/           # Su codigo va aqui
-├── inputs/             # Vacio. Jebi pone aqui el test dataset al evaluar
-└── outputs/            # Vacio. Su run.sh escribe aqui
-```
-
-## Setup local
-
-Para desarrollar, descarguen el dataset de desarrollo desde el link en su correo y colocando los 3 archivos en `./inputs/` localmente. **No commiteen los archivos de video al repo** (ya estan en `.gitignore`).
-
-```bash
-# Una vez con los datos en ./inputs/
-bash run.sh
-# Ver resultados en ./outputs/
-```
-
-## Tips
-
-- Empiecen por explorar los datos antes de escribir codigo. Que ven en el video? Que muestra el IMU?
-- Definan que significa "productividad" en su solucion antes de medirla
-- Pregunten a los mentores. El reto es deliberadamente vago
-- Sonnet 4.6 es el modelo default de Claude Code y alcanza para casi todo. No cambien a Opus sin necesidad real
-- Los 4 entregables minimos al cierre del Block 2:
-  1. Que midieron, y como?
-  2. Que les dijeron los datos?
-  3. Que le recomendarian al operador de mina?
-  4. Si tuvieran 6h mas, que construirian despues?
-
-Buena suerte.
+[Consigna original, formato de entrada y requisitos de entrega](RETO.md)
